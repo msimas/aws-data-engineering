@@ -1,0 +1,12 @@
+aws_region   = "us-east-1"
+project_name = "nyctaxi-lake"
+environment  = "dev"
+
+taxi_months = ["2025-01", "2025-02", "2025-03"]
+
+# Set false if S3 Tables <-> Glue integration is already enabled in this account/region
+manage_s3tables_catalog_integration = true
+
+# glue_execution_class         = "FLEX"
+# pipeline_schedule_expression = "cron(0 6 5 * ? *)"   # 06:00 UTC on the 5th of each month
+# table_bucket_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/..."
