@@ -18,3 +18,4 @@ tfplan
 __pycache__/
 *.pyc
 .venv/
+.terraform.lock.hcl

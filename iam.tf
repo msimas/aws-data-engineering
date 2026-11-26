@@ -10,6 +10,12 @@ locals {
     "arn:${local.partition}:glue:${local.region}:${local.account_id}:table/${local.s3tables_catalog_name}/${local.table_bucket_name}/*/*",
   ]
 
+  glue_read_actions = ["glue:GetCatalog", "glue:GetCatalogs", "glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables"]
+
+  # Since smus/ registers S3 Tables with Lake Formation, Athena reads table data through LF
+  # credential vending, so every Athena-side principal also needs lakeformation:GetDataAccess
+  # (granted separately below). The tables keep IAM_ALLOWED_PRINCIPALS, so IAM still governs who
+  # may read them.
   s3tables_read_actions = [
     "s3tables:GetTableBucket",
     "s3tables:GetNamespace",
@@ -79,7 +85,7 @@ data "aws_iam_policy_document" "glue_job" {
   statement {
     sid       = "LakeFormationCredentialVending"
     actions   = ["lakeformation:GetDataAccess"]
-    resources = ["*"] # no-op under IAM-mode access; needed if you later switch the catalog to Lake Formation
+    resources = ["*"] # needed once S3 Tables is registered with Lake Formation (see smus/)
   }
 
   dynamic "statement" {
@@ -139,8 +145,14 @@ data "aws_iam_policy_document" "sfn" {
 
   statement {
     sid       = "ReadS3TablesViaCatalog"
-    actions   = ["glue:GetCatalog", "glue:GetDatabase", "glue:GetTable"]
+    actions   = local.glue_read_actions
     resources = local.glue_s3tables_arns
+  }
+
+  statement {
+    sid       = "LakeFormationCredentialVending"
+    actions   = ["lakeformation:GetDataAccess"]
+    resources = ["*"]
   }
 
   statement {
@@ -212,8 +224,14 @@ data "aws_iam_policy_document" "analyst" {
 
   statement {
     sid       = "ReadCatalog"
-    actions   = ["glue:GetCatalog", "glue:GetCatalogs", "glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables"]
+    actions   = local.glue_read_actions
     resources = local.glue_s3tables_arns
+  }
+
+  statement {
+    sid       = "LakeFormationCredentialVending"
+    actions   = ["lakeformation:GetDataAccess"]
+    resources = ["*"]
   }
 
   statement {

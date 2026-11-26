@@ -44,3 +44,13 @@ output "run_pipeline_command" {
 output "sample_query" {
   value = "SELECT * FROM \"${local.athena_catalog}\".\"${local.curated_namespace}\".\"yellow_trips\" LIMIT 10;"
 }
+
+output "s3tables_catalog_generation" {
+  description = "Changes whenever the s3tablescatalog is recreated (e.g. an access-mode change). smus/ uses it to re-create its Lake Formation grants."
+  value       = terraform_data.catalog_generation.id
+}
+
+output "lakeformation_catalog_id" {
+  description = "Lake Formation / Glue catalog id of this stack's table bucket."
+  value       = local.table_catalog_id
+}
