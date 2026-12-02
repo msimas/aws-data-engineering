@@ -30,11 +30,28 @@ resource "terraform_data" "catalog_describe" {
     catalog    = local.table_catalog_id
   }
 
+  # Right after the federated catalog is created, Lake Formation can reject grants on it for a
+  # short while with "AccessDeniedException: Insufficient Glue permissions to access catalog"
+  # (or EntityNotFoundException), even for an LF admin. Retry those with backoff (~2.5 min max);
+  # fail immediately on anything else.
   provisioner "local-exec" {
-    command = <<-EOT
-      aws lakeformation grant-permissions --region ${self.input.region} --catalog-id ${self.input.account_id} \
-        --principal DataLakePrincipalIdentifier=${self.input.principal} \
-        --resource '{"Catalog":{"Id":"${self.input.catalog}"}}' --permissions DESCRIBE
+    interpreter = ["bash", "-c"]
+    command     = <<-EOT
+      for attempt in 1 2 3 4 5 6 7 8; do
+        if out=$(aws lakeformation grant-permissions --region ${self.input.region} --catalog-id ${self.input.account_id} \
+              --principal DataLakePrincipalIdentifier=${self.input.principal} \
+              --resource '{"Catalog":{"Id":"${self.input.catalog}"}}' --permissions DESCRIBE 2>&1); then
+          exit 0
+        fi
+        case "$out" in
+          *"Insufficient Glue permissions"*|*EntityNotFoundException*)
+            echo "catalog not visible to Lake Formation yet (attempt $attempt), retrying in $((attempt * 5))s" >&2
+            sleep $((attempt * 5)) ;;
+          *) echo "$out" >&2; exit 1 ;;
+        esac
+      done
+      echo "$out" >&2
+      exit 1
     EOT
   }
 
