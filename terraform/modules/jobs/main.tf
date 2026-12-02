@@ -5,9 +5,9 @@
 #   lakehouse dbt ...  curated.* -> analytics.*, marts.* (dbt-athena)    (dbt task definition)
 #
 # Two task definitions share the image but get different roles (least privilege) and sizes.
-# The image is built and pushed OUTSIDE Terraform (container/build.sh or CI). Terraform only
-# references it by var.container_image_tag; ECS pulls it when a task starts, so the tag may be
-# pushed after `terraform apply`, as long as it exists before the pipeline runs.
+# The image lives in an ECR repository owned by the bootstrap stack (terraform/bootstrap) and is
+# built and pushed OUTSIDE Terraform (container/build.sh or CI). This module only references it
+# as <image_repository_url>:<container_image_tag>; ECS pulls it when a task starts.
 
 data "aws_caller_identity" "current" {}
 data "aws_partition" "current" {}
@@ -18,7 +18,7 @@ locals {
   partition  = data.aws_partition.current.partition
   region     = data.aws_region.current.region
 
-  container_image   = "${aws_ecr_repository.jobs.repository_url}:${var.container_image_tag}"
+  container_image   = "${var.image_repository_url}:${var.container_image_tag}"
   dbt_artifacts_uri = "s3://${var.assets_bucket.id}/dbt/runs"
 
   log_config = {
@@ -29,30 +29,6 @@ locals {
       awslogs-stream-prefix = "jobs"
     }
   }
-}
-
-# ---------------------------------------------------------------- image registry
-
-resource "aws_ecr_repository" "jobs" {
-  name                 = "${var.name}-jobs"
-  image_tag_mutability = "MUTABLE" # build.sh tags uncommitted builds "<sha>-dirty" and may re-push them
-  force_delete         = var.force_destroy
-
-  image_scanning_configuration {
-    scan_on_push = true
-  }
-}
-
-resource "aws_ecr_lifecycle_policy" "jobs" {
-  repository = aws_ecr_repository.jobs.name
-  policy = jsonencode({
-    rules = [{
-      rulePriority = 1
-      description  = "Keep the 20 most recent images"
-      selection    = { tagStatus = "any", countType = "imageCountMoreThan", countNumber = 20 }
-      action       = { type = "expire" }
-    }]
-  })
 }
 
 # ---------------------------------------------------------------- networking

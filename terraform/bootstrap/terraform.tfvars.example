@@ -1,0 +1,6 @@
+# Must match the main stack (../terraform.tfvars).
+aws_region   = "us-east-1"
+project_name = "nyctaxi-lake"
+environment  = "dev"
+
+# force_delete = false   # keep images on destroy (recommended outside a sandbox)

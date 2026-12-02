@@ -3,7 +3,10 @@
 #   storage   raw + assets buckets, S3 table bucket, namespaces, taxi_zones table
 #   catalog   s3tablescatalog (Glue federated catalog, Lake Formation mode) + every LF grant
 #   query     Athena workgroup, saved queries, analyst role
-#   jobs      ECR repo, ECS cluster, Fargate task definitions (ingest/load, dbt) + their roles
+#   jobs      ECS cluster, Fargate task definitions (ingest/load, dbt) + their roles
+#
+# The ECR repository for the jobs image is NOT here: the bootstrap stack (bootstrap/) owns it, so
+# an image can be pushed before this stack is applied. This stack looks it up by name.
 #   pipeline  Step Functions: ingest -> load -> dbt -> Athena smoke test, optional schedule
 
 locals {
@@ -23,6 +26,11 @@ locals {
     databases = { for ns in keys(local.namespaces) : ns => ["DESCRIBE"] }
     tables    = { for ns in keys(local.namespaces) : ns => ["SELECT", "DESCRIBE"] }
   }
+}
+
+# Created by bootstrap/. Fails at plan time with RepositoryNotFoundException if it hasn't been applied.
+data "aws_ecr_repository" "jobs" {
+  name = coalesce(var.ecr_repository_name, "${local.name}-jobs")
 }
 
 module "storage" {
@@ -77,15 +85,16 @@ module "query" {
 module "jobs" {
   source = "./modules/jobs"
 
-  name                = local.name
-  container_image_tag = var.container_image_tag
-  cpu_architecture    = var.task_cpu_architecture
-  loader_cpu          = var.loader_task_cpu
-  loader_memory       = var.loader_task_memory
-  dbt_cpu             = var.dbt_task_cpu
-  dbt_memory          = var.dbt_task_memory
-  subnet_ids          = var.task_subnet_ids
-  assign_public_ip    = var.task_assign_public_ip
+  name                 = local.name
+  image_repository_url = data.aws_ecr_repository.jobs.repository_url
+  container_image_tag  = var.container_image_tag
+  cpu_architecture     = var.task_cpu_architecture
+  loader_cpu           = var.loader_task_cpu
+  loader_memory        = var.loader_task_memory
+  dbt_cpu              = var.dbt_task_cpu
+  dbt_memory           = var.dbt_task_memory
+  subnet_ids           = var.task_subnet_ids
+  assign_public_ip     = var.task_assign_public_ip
 
   raw_bucket        = { id = module.storage.raw_bucket_id, arn = module.storage.raw_bucket_arn }
   assets_bucket     = { id = module.storage.assets_bucket_id, arn = module.storage.assets_bucket_arn }
@@ -96,7 +105,6 @@ module "jobs" {
   athena_catalog    = module.catalog.athena_catalog
   athena_workgroup  = { name = module.query.workgroup_name, arn = module.query.workgroup_arn }
   iam_access        = module.catalog.iam_access
-  force_destroy     = var.force_destroy
 }
 
 module "pipeline" {

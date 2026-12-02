@@ -54,8 +54,8 @@ output "sample_query" {
 # ---------------------------------------------------------------- jobs + pipeline
 
 output "ecr_repository_url" {
-  description = "ECR repository for the jobs image. Push with: container/build.sh <this> <container_image_tag>."
-  value       = module.jobs.ecr_repository_url
+  description = "ECR repository of the jobs image (owned by bootstrap/). Push with: container/build.sh <this> <tag>."
+  value       = data.aws_ecr_repository.jobs.repository_url
 }
 
 output "container_image" {

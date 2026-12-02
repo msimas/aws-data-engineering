@@ -3,8 +3,13 @@ variable "name" {
   type        = string
 }
 
+variable "image_repository_url" {
+  description = "ECR repository URL of the jobs image (created by the bootstrap stack)."
+  type        = string
+}
+
 variable "container_image_tag" {
-  description = "Tag of the jobs image in this module's ECR repo (built and pushed outside Terraform)."
+  description = "Tag of the jobs image in image_repository_url (built and pushed outside Terraform)."
   type        = string
 }
 
@@ -92,10 +97,4 @@ variable "iam_access" {
     s3tables_read_actions  = list(string)
     s3tables_write_actions = list(string)
   })
-}
-
-variable "force_destroy" {
-  description = "Allow destroy to delete the ECR repository with images in it."
-  type        = bool
-  default     = false
 }

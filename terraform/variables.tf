@@ -68,9 +68,9 @@ variable "athena_bytes_scanned_cutoff" {
 
 variable "container_image_tag" {
   description = <<-EOT
-    Tag of the jobs image in this stack's ECR repo (terraform output ecr_repository_url), built and
-    pushed separately with container/build.sh or CI. build.sh defaults to the 12-char git commit.
-    ECS pulls it when a task starts, so it can be pushed after apply but must exist before a run.
+    Tag of the jobs image in the bootstrap stack's ECR repo, built and pushed with container/build.sh
+    or CI (build.sh defaults to the 12-char git commit). ECS pulls it when a task starts, so it can
+    also be pushed after apply, but it must exist before a run.
   EOT
   type        = string
 
@@ -78,6 +78,12 @@ variable "container_image_tag" {
     condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.container_image_tag))
     error_message = "container_image_tag must be a valid Docker tag."
   }
+}
+
+variable "ecr_repository_name" {
+  description = "Name of the jobs image repository (created by bootstrap/). Null = <project_name>-<environment>-jobs, the bootstrap default."
+  type        = string
+  default     = null
 }
 
 variable "task_cpu_architecture" {

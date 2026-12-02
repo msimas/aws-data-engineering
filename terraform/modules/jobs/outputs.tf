@@ -1,7 +1,3 @@
-output "ecr_repository_url" {
-  value = aws_ecr_repository.jobs.repository_url
-}
-
 output "container_image" {
   value = local.container_image
 }
