@@ -38,37 +38,6 @@ variable "tlc_base_url" {
   default     = "https://d37ci6vzurychx.cloudfront.net"
 }
 
-# ---------------------------------------------------------------- Glue
-
-variable "glue_version" {
-  description = "Glue version for the Spark job. 6.0 = Spark 4.1 / Iceberg 1.11 (GA Aug 2026, ~30% cheaper than 5.x)."
-  type        = string
-  default     = "6.0"
-}
-
-variable "glue_worker_type" {
-  description = "Glue Spark worker type."
-  type        = string
-  default     = "G.1X"
-}
-
-variable "glue_number_of_workers" {
-  description = "Number of Glue Spark workers. 2 is plenty for a few months of yellow-taxi data."
-  type        = number
-  default     = 2
-}
-
-variable "glue_execution_class" {
-  description = "STANDARD or FLEX. FLEX runs on spare capacity at a lower price, which suits batch jobs that are not time-critical."
-  type        = string
-  default     = "STANDARD"
-
-  validation {
-    condition     = contains(["STANDARD", "FLEX"], var.glue_execution_class)
-    error_message = "glue_execution_class must be STANDARD or FLEX."
-  }
-}
-
 # ---------------------------------------------------------------- S3 Tables / catalog
 
 variable "manage_s3tables_catalog_integration" {
@@ -93,6 +62,69 @@ variable "athena_bytes_scanned_cutoff" {
   description = "Per-query data-scanned guardrail for the Athena workgroup, in bytes."
   type        = number
   default     = 10737418240 # 10 GiB
+}
+
+# ---------------------------------------------------------------- Fargate jobs
+
+variable "container_image_tag" {
+  description = <<-EOT
+    Tag of the jobs image in this stack's ECR repo (terraform output ecr_repository_url), built and
+    pushed separately with container/build.sh or CI. build.sh defaults to the 12-char git commit.
+    ECS pulls it when a task starts, so it can be pushed after apply but must exist before a run.
+  EOT
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$", var.container_image_tag))
+    error_message = "container_image_tag must be a valid Docker tag."
+  }
+}
+
+variable "task_cpu_architecture" {
+  description = "X86_64 or ARM64 (Graviton, ~20% cheaper). Must match the image: build with PLATFORM=linux/arm64 for ARM64."
+  type        = string
+  default     = "X86_64"
+
+  validation {
+    condition     = contains(["X86_64", "ARM64"], var.task_cpu_architecture)
+    error_message = "task_cpu_architecture must be X86_64 or ARM64."
+  }
+}
+
+variable "loader_task_cpu" {
+  description = "Fargate CPU units for the ingest/load task."
+  type        = number
+  default     = 2048
+}
+
+variable "loader_task_memory" {
+  description = "Fargate memory (MiB) for the ingest/load task. One TLC month peaks at a few GB in Arrow."
+  type        = number
+  default     = 8192
+}
+
+variable "dbt_task_cpu" {
+  description = "Fargate CPU units for the dbt task. Athena does the heavy lifting, so 0.5-1 vCPU is plenty."
+  type        = number
+  default     = 1024
+}
+
+variable "dbt_task_memory" {
+  description = "Fargate memory (MiB) for the dbt task. Must be a valid pairing with dbt_task_cpu."
+  type        = number
+  default     = 2048
+}
+
+variable "task_subnet_ids" {
+  description = "Subnets for the Fargate tasks. Null = the default VPC's default subnets (with task_assign_public_ip = true)."
+  type        = list(string)
+  default     = null
+}
+
+variable "task_assign_public_ip" {
+  description = "Give tasks a public IP. Set false in private subnets with a NAT gateway (ingest downloads from the internet)."
+  type        = bool
+  default     = true
 }
 
 # ---------------------------------------------------------------- Orchestration

@@ -1,21 +1,23 @@
-# NYC Taxi Lakehouse on AWS: S3 Tables + Glue + Athena
+# NYC Taxi Lakehouse on AWS: S3 Tables + Fargate + dbt + Athena
 
 A Terraform sample of a serverless lakehouse built on current AWS products (late 2026):
 
 - It ingests the public **NYC TLC yellow-taxi** trip records.
 - It stores them as **Apache Iceberg tables in Amazon S3 Tables**.
 - It catalogs them in the **AWS Glue Data Catalog**.
-- You query them with **Amazon Athena**, or with any Iceberg engine through the Glue Iceberg REST endpoint.
+- Every batch step runs as an **ECS Fargate task** from one container image (`container/`): a Python
+  ingest/load (PyArrow + PyIceberg) and a **dbt** project (dbt-athena).
+- You query the tables with **Amazon Athena**, or with any Iceberg engine through the Glue Iceberg REST endpoint.
 
 ```
-             ┌────────────── Step Functions (STANDARD, JSONata) ── optional EventBridge Scheduler ──────────────┐
-             │                                                                                                 │
- TLC public  │  ① Glue Python shell          ② Glue 6.0 Spark (Iceberg 1.11, Spark 4.1)        ③ Athena smoke test │
- CloudFront ─┼─▶ ingest_raw  ──▶  S3 raw bucket  ──▶  load_curated  ──▶  S3 TABLE BUCKET  ◀── Athena engine v3    │
- (parquet,   │   (1/16 DPU)       (bronze, versioned,  (clean, type,      ├─ curated.yellow_trips   (managed results)│
-  csv)       │                     Intelligent-Tiering) idempotent/month) ├─ curated.taxi_zones                      │
-             │                                                          └─ analytics.daily_trip_summary           │
-             └─────────────────────────────────────────────────────────────────────────────────────────────────┘
+             ┌──────────────────── Step Functions (STANDARD, JSONata) ── optional EventBridge Scheduler ─────────────────────┐
+             │        one image in ECR (container/), three Fargate steps, each followed by an exit-code check              │
+ TLC public  │  ① lakehouse ingest     ② lakehouse load (PyIceberg)        ③ lakehouse dbt build (dbt-athena)   ④ Athena    │
+ CloudFront ─┼─▶ S3 raw bucket ──▶  curated.yellow_trips   ──▶  Athena  ──▶  analytics.daily_trip_summary     smoke test  │
+ (parquet,   │   (bronze, versioned,  curated.taxi_zones          CTAS        marts.borough_flows_monthly                   │
+  csv)       │    Intelligent-Tiering) (clean, typed,                         marts.hourly_demand                           │
+             │                         idempotent per month)                  marts.zone_monthly_kpis   (+ data tests)      │
+             └─────────────────────────────────────── all in the S3 TABLE BUCKET ──────────────────────────────────────────────┘
                                                   ▲
                          Glue Data Catalog: federated catalog  s3tablescatalog/<table-bucket>
                          (Lake Formation mode; Iceberg REST at https://glue.<region>.amazonaws.com/iceberg)
@@ -25,14 +27,15 @@ A Terraform sample of a serverless lakehouse built on current AWS products (late
 
 | File | Resources |
 |---|---|
-| `s3tables.tf` | Table bucket (SSE-S3 or KMS, unreferenced-file cleanup), namespaces `curated` and `analytics`, Terraform-managed `taxi_zones` table with compaction and snapshot policies |
+| `s3tables.tf` | Table bucket (SSE-S3 or KMS, unreferenced-file cleanup), namespaces `curated`, `analytics` and `marts`, Terraform-managed `taxi_zones` table with compaction and snapshot policies |
 | `glue_catalog.tf` | `s3tablescatalog` federated catalog, which is the S3 Tables ↔ Glue Data Catalog integration, in **Lake Formation mode** |
 | `lakeformation.tf` | S3 Tables registration with Lake Formation, the Terraform caller as LF admin, explicit LF grants for every role (see [Permissions model](#permissions-model)) |
-| `s3.tf` | Raw landing bucket and an assets bucket (scripts, temp, Spark UI). Both block public access, enforce TLS only and use bucket-owner ownership |
-| `glue_jobs.tf` | `ingest_raw` (Python shell) and `load_curated` (Glue 6.0 Spark, Iceberg) |
-| `orchestration.tf` | Step Functions pipeline (ingest → load → Athena check) and an optional schedule |
+| `s3.tf` | Raw landing bucket and an assets bucket (dbt run artifacts). Both block public access, enforce TLS only and use bucket-owner ownership |
+| `ecs.tf` | ECR repo, ECS cluster, the `loader` and `dbt` Fargate task definitions (same image, different roles and sizes), task roles and an egress-only security group. **The image is not built here** (see below) |
+| `orchestration.tf` | Step Functions pipeline (ingest → load → dbt → Athena check) and an optional schedule |
 | `athena.tf` | Workgroup (engine v3, managed query results, a per-query scan cap) and 8 saved queries from `sql/` |
-| `iam.tf` | Least-privilege roles for Glue, Step Functions and a read-only **analyst** role (the IAM half of the permissions model) |
+| `iam.tf` | Least-privilege roles for Step Functions and a read-only **analyst** role (the IAM half of the permissions model) |
+| `container/` | The jobs image, built separately: `Dockerfile`, `pyproject.toml` + `uv.lock`, the `lakehouse` CLI (`src/lakehouse/`), the dbt project (`dbt/`) and `build.sh` |
 | `scripts/` | `athena-query.sh` (run SQL from the CLI) and `lf-add-admin.sh` (append an LF admin safely) |
 
 ## Deploy
@@ -40,18 +43,76 @@ A Terraform sample of a serverless lakehouse built on current AWS products (late
 Prerequisites:
 - Terraform ≥ 1.7. `smus/` needs it, and the root stack has been tested with 1.17.
 - The AWS CLI and `python3` on the machine running Terraform. A few Lake Formation calls go through the CLI (see [Terraform workarounds](#terraform-workarounds)).
+- **Docker** (with BuildKit) wherever you build the image: a laptop or CI. Terraform itself doesn't need it.
+- A default VPC, or set `task_subnet_ids` (see [Batch jobs](#batch-jobs-one-image-on-fargate)).
 - AWS credentials with admin-level rights in a sandbox account. `terraform apply` makes the caller a **Lake Formation data lake administrator**.
-- A region where S3 Tables and Glue 6.0 are available. The default is `us-east-1`.
+- A region where S3 Tables, Fargate and Athena are available. The default is `us-east-1`.
 
 ```bash
 cp terraform.tfvars.example terraform.tfvars   # adjust as needed
+TAG=$(git rev-parse --short=12 HEAD)          # the image tag Terraform will reference
+
 terraform init
-terraform plan -out tfplan
-terraform apply tfplan
+terraform apply -var container_image_tag=$TAG  # creates the ECR repo; tasks reference <repo>:$TAG
+
+# build + push the image (separately from Terraform; see "Build and push the container image" below)
+container/build.sh "$(terraform output -raw ecr_repository_url)" "$TAG"
 
 # run the pipeline (~5-10 min for 3 months, ~10M trips)
 $(terraform output -raw run_pipeline_command)
 ```
+
+Set `container_image_tag` in `terraform.tfvars` instead of passing `-var` each time. ECS pulls the image when a
+task starts, so the tag can be pushed after `apply`, but it must exist before the pipeline runs.
+
+### Build and push the container image
+
+The jobs image is built from `container/` and pushed to the ECR repository Terraform creates
+(`<account>.dkr.ecr.<region>.amazonaws.com/<project>-<env>-jobs`). You need Docker with BuildKit (the
+default since Docker 23), the AWS CLI, and credentials allowed to push to that repository.
+
+**With the helper script.** It logs in to ECR, builds and pushes:
+
+```bash
+REPO=$(terraform output -raw ecr_repository_url)
+
+container/build.sh "$REPO"            # tag = git commit (12 chars), "-dirty" if container/ has uncommitted changes
+container/build.sh "$REPO" v1.2.0     # or an explicit tag
+PLATFORM=linux/arm64 container/build.sh "$REPO"   # Graviton; pair with task_cpu_architecture = "ARM64"
+```
+
+**With plain CLI commands.** These are the same steps the script runs:
+
+```bash
+REPO=$(terraform output -raw ecr_repository_url)     # e.g. 123456789012.dkr.ecr.us-east-1.amazonaws.com/nyctaxi-lake-dev-jobs
+REGION=$(echo "$REPO" | cut -d. -f4)                 # region is the 4th dot-separated field of the registry host
+TAG=$(git rev-parse --short=12 HEAD)
+
+# 1. authenticate Docker to the registry (the token lasts 12 hours)
+aws ecr get-login-password --region "$REGION" \
+  | docker login --username AWS --password-stdin "${REPO%%/*}"
+
+# 2. build for the platform the tasks run on (linux/amd64 for X86_64, linux/arm64 for ARM64)
+docker build --platform linux/amd64 -t "$REPO:$TAG" container/
+
+# 3. push, then check that ECR has it
+docker push "$REPO:$TAG"
+aws ecr describe-images --region "$REGION" --repository-name "${REPO#*/}" --image-ids imageTag="$TAG"
+```
+
+**Point the tasks at the new image.** Use the same tag for Terraform, which registers new task definition revisions
+that the pipeline uses from its next run:
+
+```bash
+terraform apply -var container_image_tag="$TAG"
+```
+
+Notes:
+- On an x86 machine, building for `linux/arm64` needs QEMU emulation (`docker run --privileged --rm tonistiigi/binfmt --install arm64`)
+  or `docker buildx` with an arm64 builder.
+- The repo keeps the 20 most recent images (`aws_ecr_lifecycle_policy.jobs`), and scans each push for vulnerabilities:
+  `aws ecr describe-image-scan-findings --repository-name "${REPO#*/}" --image-id imageTag="$TAG"`.
+- To try the image locally before pushing: `docker run --rm "$REPO:$TAG" --help`.
 
 Then open the Athena console:
 1. Choose the workgroup `nyctaxi-lake-dev-lakehouse`.
@@ -69,8 +130,8 @@ SELECT * FROM "s3tablescatalog/nyctaxi-lake-dev-tables"."curated"."yellow_trips"
 > `terraform import 'aws_glue_catalog.s3tables[0]' s3tablescatalog`. If it was created in IAM mode, it must
 > be recreated to switch: `terraform apply -replace='aws_glue_catalog.s3tables[0]'`.
 
-To backfill more months, change `taxi_months` and re-apply. Each run overwrites only the month partitions it
-loads, so re-runs are idempotent.
+To backfill more months, change `taxi_months` and re-apply (it's passed to the loader as `TAXI_MONTHS`). Each run
+overwrites only the month partitions it loads, so re-runs are idempotent.
 
 ## Design choices and recommendations
 
@@ -87,20 +148,73 @@ loads, so re-runs are idempotent.
   SageMaker Unified Studio can only read LF-governed catalogs. The full story is in [Permissions model](#permissions-model).
 - Lake Formation mode also unlocks column, row and cell-level security, LF-Tags and cross-account sharing.
 
-**Ingestion: Glue Python shell to bronze, then Glue 6.0 Spark to Iceberg.**
+<a id="batch-jobs-one-image-on-fargate"></a>
+**Batch jobs: one image on Fargate.**
+- `container/` builds one image whose entrypoint is the `lakehouse` CLI:
+
+  | Command | Does | Task definition |
+  |---|---|---|
+  | `lakehouse ingest [--months ..] [--force]` | Streams TLC files into the raw bucket | `loader` (2 vCPU / 8 GB) |
+  | `lakehouse load [--months ..]` | Raw files → `curated.*` Iceberg tables | `loader` |
+  | `lakehouse dbt [args]` | dbt-athena: `curated` → `analytics`, `marts` (defaults to `build`) | `dbt` (1 vCPU / 2 GB) |
+
+- There are two task definitions so each role is **least privilege**. `loader` can write the raw bucket and `curated`; `dbt`
+  can only read `curated` and owns `analytics` and `marts`. The pipeline picks the command with a container override.
+- **Python dependencies are managed with uv.** `pyproject.toml` and `uv.lock` pin everything, and the Dockerfile runs
+  `uv sync --locked` in a build stage. The runtime image keeps only the virtualenv (no uv, no build cache).
+- **The image is built outside Terraform** (`container/build.sh <repo> [tag]`, or CI). Terraform only references
+  `container_image_tag`. `build.sh` defaults to the git commit and appends `-dirty` for uncommitted changes. To build for
+  Graviton, set `PLATFORM=linux/arm64` and `task_cpu_architecture = "ARM64"` together.
+- Every Step Functions task is followed by a **Choice on the container exit code**, so a failed ingest, load, dbt model or
+  dbt test always fails the execution, and the smoke test never runs on bad data. Logs are in CloudWatch under `/ecs/<name>-jobs`.
+- To run one job on its own: `terraform output -json run_task_commands`. Each entry is an `aws ecs run-task` command; edit the
+  `command` array to pass other arguments (`["load","--months","2025-02"]`, `["dbt","build","--select","hourly_demand"]`).
+- Networking defaults to the default VPC with a public IP, because the tasks only make outbound HTTPS calls. For private
+  subnets set `task_subnet_ids` and `task_assign_public_ip = false`, and provide a NAT gateway (ingest downloads from the internet).
+
+**Load: PyArrow + PyIceberg instead of Spark.**
+- One TLC month is ~3-4M rows (~60 MB parquet). One Fargate task loads it in seconds, so a Spark cluster isn't worth
+  its start-up time or cost here. Tested locally on real 2024-01 and 2025-01 files: about 3-4 s per month.
 - Raw files are kept unchanged in a versioned bucket. That makes the pipeline replayable, and you can audit what you loaded.
-- Glue 6.0 (Spark 4.1.1, Iceberg 1.11) is about 30% cheaper than 5.x. Set `glue_execution_class = "FLEX"` for further savings on batch work.
-- The Spark job talks to S3 Tables through the **Glue Iceberg REST endpoint** instead of a client-side catalog jar. That same endpoint
-  serves PyIceberg, DuckDB, Trino, Snowflake and others.
-- **Tables are pinned to Iceberg format v2.** Glue 6.0 can write v3, but Athena SQL cannot read v3 tables yet.
-- The job handles **TLC schema drift** between releases: `Airport_fee` casing, int↔double changes, and the new 2025 `cbd_congestion_fee` column.
-- `yellow_trips` is partitioned by **month** rather than day. A month is ~3-4M rows and ~60 MB, so daily partitions would produce tiny files.
-  Files are sorted by pickup zone to improve min/max pruning.
+- PyIceberg writes through the **Glue Iceberg REST endpoint** (SigV4, LF-vended credentials). That same endpoint serves
+  Spark, DuckDB, Trino, Snowflake and others.
+- **Idempotent per month:** each month is an `overwrite` filtered to that month. The filter lines up with the
+  `month(pickup_datetime)` partition, so the old files are dropped from metadata without any rewrite. (PyIceberg's
+  `dynamic_partition_overwrite` only supports identity partitions.)
+- **Tables are pinned to Iceberg format v2**, because Athena SQL cannot read v3 tables yet.
+- The load handles **TLC schema drift** between releases: `Airport_fee` casing, int↔double changes, and the new 2025 `cbd_congestion_fee` column.
+- `yellow_trips` is partitioned by **month** rather than day, because daily partitions would produce tiny files.
+  Rows are sorted by pickup zone to improve min/max pruning.
 - Money columns are `DECIMAL(10,2)`, and timestamps are Iceberg `timestamp`. TLC times are NYC local time, not UTC.
+- If you outgrow a single task (years of history, many datasets), move `load` to **EMR Serverless** or Glue Spark. The tables don't change.
+
+**Transformations: dbt-athena.**
+- `container/dbt/` uses **dbt-athena 1.11**, which writes to S3 Tables natively. `catalogs.yml` declares an `s3_tables` write
+  integration for `s3tablescatalog/<table-bucket>`, and the `analytics` and `marts` models set `catalog_name: lake`.
+- dbt owns **`analytics`** (`daily_trip_summary`, same name and columns as before, partitioned by month) and **`marts`**
+  (`borough_flows_monthly`, `hourly_demand`, `zone_monthly_kpis`). A `generate_schema_name` override uses a model's `schema`
+  as the namespace name as-is. Staging models are `ephemeral` because Athena can't create views in `s3tablescatalog`.
+- S3 Tables doesn't support `ALTER TABLE RENAME`, so a `table` model is **dropped and recreated** on each run rather than
+  swapped in. Readers can see a short gap. Use `incremental` (Iceberg `merge`) for tables that must stay readable during a run.
+- Each run uploads `manifest.json`, `run_results.json` and `dbt.log` to `terraform output -raw dbt_artifacts_uri`, kept 30 days.
+
+**Develop locally** (needs [uv](https://docs.astral.sh/uv/) and AWS credentials with matching LF grants):
+
+```bash
+cd container
+uv sync                                   # creates .venv from uv.lock
+export AWS_REGION=us-east-1 AWS_ACCOUNT_ID=... RAW_BUCKET=... TABLE_BUCKET=nyctaxi-lake-dev-tables TAXI_MONTHS=2025-01
+uv run lakehouse load --months 2025-01
+
+export DBT_TABLE_CATALOG=$(terraform -chdir=.. output -raw athena_catalog) DBT_ATHENA_WORKGROUP=nyctaxi-lake-dev-lakehouse
+export DBT_PROJECT_DIR=$PWD/dbt DBT_PROFILES_DIR=$PWD/dbt
+uv run lakehouse dbt build --select hourly_demand
+uv add <package>                          # add a dependency (updates pyproject.toml + uv.lock)
+```
 
 **SQL engine: Athena engine v3.**
 - It is serverless and pay per TB scanned, so it is the natural default for ad-hoc SQL on S3 Tables.
-- It supports Iceberg time travel and metadata tables (see `sql/06` and `sql/07`). It can also write to S3 Tables with `CREATE TABLE` and `INSERT`.
+- It supports Iceberg time travel and metadata tables (see `sql/06` and `sql/07`). It can also write to S3 Tables with `CREATE TABLE` and `INSERT`, which is what dbt uses.
 - **Managed query results** remove the results bucket entirely.
 - The per-query scan cap (`athena_bytes_scanned_cutoff`) guards against runaway costs.
 - Alternatives that work on the same tables with no data movement:
@@ -110,7 +224,7 @@ loads, so re-runs are idempotent.
   - **DuckDB / PyIceberg** locally via the REST endpoint (`terraform output iceberg_rest_endpoint`).
 
 **Orchestration: Step Functions with `.sync` integrations.**
-- You get retries, visual run history and native Athena and Glue tasks, which Glue Workflows lack.
+- You get retries, visual run history, and native ECS and Athena tasks.
 - Set `pipeline_schedule_expression` to run monthly with EventBridge Scheduler.
 - For many DAGs, consider Amazon MWAA (Airflow).
 
@@ -118,9 +232,11 @@ loads, so re-runs are idempotent.
 - Remote state with an S3 backend and `use_lockfile`. A commented block is in `versions.tf`.
 - `force_destroy = false`, and `prevent_destroy` on the catalog.
 - KMS for the table bucket.
-- **Glue Data Quality** rulesets on `curated.yellow_trips`.
+- CI that builds and pushes the image on changes to `container/`, then applies Terraform with the new `container_image_tag`.
+- Immutable ECR tags once every image comes from CI.
+- More dbt tests (or **Glue Data Quality** rulesets) on `curated.yellow_trips`.
 - CloudWatch alarms on Step Functions failures.
-- CI that runs `terraform fmt -check`, `terraform validate`, `tflint` and `checkov`.
+- CI that runs `terraform fmt -check`, `terraform validate`, `tflint`, `checkov`, `ruff` and `dbt parse`.
 
 ## Permissions model
 
@@ -138,10 +254,11 @@ data and hands short-lived credentials to principals that hold an LF grant.
 
 Lake Formation grants are made at three levels. Catalog ids look like `<account>:s3tablescatalog/<table-bucket>`.
 
-| Principal | IAM (`iam.tf`, AWS-managed for SMUS) | Catalog | Databases `curated`, `analytics` | Tables (wildcard, includes future tables) |
+| Principal | IAM (`iam.tf`, `ecs.tf`, AWS-managed for SMUS) | Catalog | Databases (`curated`, `analytics`, `marts` unless noted) | Tables (wildcard, includes future tables) |
 |---|---|---|---|---|
-| `…-glue-job` (Spark load) | Glue + `s3tables:*` read/write + `GetDataAccess` | `DESCRIBE` | `ALL` (creates tables) | `ALL` |
-| `…-pipeline` (Step Functions → Athena check) | Glue read + `s3tables` read + `GetDataAccess` + Athena | `DESCRIBE` | `DESCRIBE` | `SELECT`, `DESCRIBE` |
+| `…-loader` (Fargate: ingest, load) | Raw bucket + Glue read/create table + `s3tables:*` read/write + `GetDataAccess` | `DESCRIBE` | `curated`: `ALL` (creates tables) | `curated`: `ALL` |
+| `…-dbt` (Fargate: dbt → Athena) | Athena workgroup + Glue read/create/delete table + `s3tables:*` read/write + `GetDataAccess` | `DESCRIBE` | `curated`: `DESCRIBE`; `analytics`, `marts`: `ALL` | `curated`: `SELECT`, `DESCRIBE`; `analytics`, `marts`: `ALL` |
+| `…-pipeline` (Step Functions → ECS tasks, Athena check) | `ecs:RunTask` + `iam:PassRole` for the task roles + Glue read + `s3tables` read + `GetDataAccess` + Athena | `DESCRIBE` | `DESCRIBE` | `SELECT`, `DESCRIBE` |
 | `…-analyst` (people, via Athena) | same as pipeline | `DESCRIBE` | `DESCRIBE` | `SELECT`, `DESCRIBE` |
 | SMUS project role `datazone_usr_role_<project>_<env>` | AWS-managed, see below | `DESCRIBE` | `DESCRIBE` | `SELECT`, `DESCRIBE` |
 | Terraform caller | admin | LF data lake **administrator** | | |
@@ -183,9 +300,9 @@ We got here by trial and error. Each row below is a failure we hit, so it doesn'
 
 | Item | Cost |
 |---|---|
-| Glue | ~$0.30–0.60 per pipeline run (2 × G.1X for a few minutes, plus 1/16 DPU) |
+| Fargate | ~$0.02 per pipeline run (2 vCPU / 8 GB and 1 vCPU / 2 GB for a few minutes each), plus a few cents a month of ECR storage |
 | S3 Tables storage | well under $1/month for ~200 MB |
-| Athena | $5/TB scanned. The sample queries scan MBs. |
+| Athena | $5/TB scanned. The sample queries scan MBs, and a dbt build scans a few hundred MB. |
 
 Nothing runs while idle. `terraform destroy` removes everything, including table data, while `force_destroy = true`.
 

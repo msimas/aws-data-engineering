@@ -1,0 +1,37 @@
+version: 2
+
+models:
+  - name: borough_flows_monthly
+    description: Trips between pickup and dropoff boroughs, per month.
+    columns:
+      - name: trip_month
+        data_tests: [not_null]
+      - name: pickup_borough
+        data_tests: [not_null]
+      - name: dropoff_borough
+        data_tests: [not_null]
+      - name: trips
+        data_tests: [not_null]
+
+  - name: hourly_demand
+    description: Trips, speed, fares and card tips by hour of day, weekday vs weekend, per month.
+    columns:
+      - name: trip_month
+        data_tests: [not_null]
+      - name: day_type
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [weekday, weekend]
+      - name: pickup_hour
+        data_tests: [not_null]
+
+  - name: zone_monthly_kpis
+    description: Per-zone monthly pickups, dropoffs, revenue and fees, ranked within the borough.
+    columns:
+      - name: trip_month
+        data_tests: [not_null]
+      - name: location_id
+        data_tests: [not_null]
+      - name: pickups
+        data_tests: [not_null]

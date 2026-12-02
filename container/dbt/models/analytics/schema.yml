@@ -1,0 +1,11 @@
+version: 2
+
+models:
+  - name: daily_trip_summary
+    description: Daily aggregates per pickup zone. Read by the saved query 05-airport-trips.
+    columns:
+      - name: trip_date
+        data_tests: [not_null]
+      - name: pu_location_id
+      - name: trips
+        data_tests: [not_null]

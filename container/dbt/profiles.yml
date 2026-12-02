@@ -1,0 +1,14 @@
+# All values come from the environment. The Fargate task definition (../dbt.tf) sets them.
+# Credentials are the task role's (default boto3 chain), so nothing secret lives here.
+# Locally: export the same variables and run with an AWS profile that has equivalent access.
+nyctaxi:
+  target: prod
+  outputs:
+    prod:
+      type: athena
+      region_name: "{{ env_var('AWS_REGION') }}"
+      database: "{{ env_var('DBT_TABLE_CATALOG') }}"     # s3tablescatalog/<table-bucket>
+      schema: "{{ env_var('DBT_SCHEMA', 'marts') }}"       # S3 Tables namespace dbt owns
+      work_group: "{{ env_var('DBT_ATHENA_WORKGROUP') }}"  # managed query results: no s3_staging_dir
+      threads: 4
+      num_retries: 3

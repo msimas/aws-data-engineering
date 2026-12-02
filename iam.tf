@@ -12,10 +12,9 @@ locals {
 
   glue_read_actions = ["glue:GetCatalog", "glue:GetCatalogs", "glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables"]
 
-  # Since smus/ registers S3 Tables with Lake Formation, Athena reads table data through LF
-  # credential vending, so every Athena-side principal also needs lakeformation:GetDataAccess
-  # (granted separately below). The tables keep IAM_ALLOWED_PRINCIPALS, so IAM still governs who
-  # may read them.
+  # S3 Tables is registered with Lake Formation, so table data is read through LF credential
+  # vending: every principal also needs lakeformation:GetDataAccess (granted per role) plus
+  # explicit LF grants (lakeformation.tf).
   s3tables_read_actions = [
     "s3tables:GetTableBucket",
     "s3tables:GetNamespace",
@@ -32,76 +31,6 @@ locals {
     "s3tables:UpdateTableMetadataLocation",
     "s3tables:PutTableData",
   ]
-}
-
-# ================================================================ Glue job role
-
-data "aws_iam_policy_document" "glue_assume" {
-  statement {
-    actions = ["sts:AssumeRole"]
-    principals {
-      type        = "Service"
-      identifiers = ["glue.amazonaws.com"]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [local.account_id]
-    }
-  }
-}
-
-resource "aws_iam_role" "glue_job" {
-  name               = "${local.name}-glue-job"
-  assume_role_policy = data.aws_iam_policy_document.glue_assume.json
-}
-
-resource "aws_iam_role_policy_attachment" "glue_service" {
-  role       = aws_iam_role.glue_job.name
-  policy_arn = "arn:${local.partition}:iam::aws:policy/service-role/AWSGlueServiceRole"
-}
-
-data "aws_iam_policy_document" "glue_job" {
-  statement {
-    sid     = "RawAndAssetsBuckets"
-    actions = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetBucketLocation"]
-    resources = flatten([
-      for b in aws_s3_bucket.this : [b.arn, "${b.arn}/*"]
-    ])
-  }
-
-  statement {
-    sid       = "GlueCatalogForS3Tables"
-    actions   = ["glue:GetCatalog", "glue:GetCatalogs", "glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables", "glue:CreateTable", "glue:UpdateTable"]
-    resources = local.glue_s3tables_arns
-  }
-
-  statement {
-    sid       = "S3TablesReadWrite"
-    actions   = concat(local.s3tables_read_actions, local.s3tables_write_actions)
-    resources = [local.table_bucket_arn, "${local.table_bucket_arn}/table/*"]
-  }
-
-  statement {
-    sid       = "LakeFormationCredentialVending"
-    actions   = ["lakeformation:GetDataAccess"]
-    resources = ["*"] # needed once S3 Tables is registered with Lake Formation (see smus/)
-  }
-
-  dynamic "statement" {
-    for_each = var.table_bucket_kms_key_arn == null ? [] : [1]
-    content {
-      sid       = "TableBucketKms"
-      actions   = ["kms:Decrypt", "kms:GenerateDataKey"]
-      resources = [var.table_bucket_kms_key_arn]
-    }
-  }
-}
-
-resource "aws_iam_role_policy" "glue_job" {
-  name   = "lakehouse-access"
-  role   = aws_iam_role.glue_job.id
-  policy = data.aws_iam_policy_document.glue_job.json
 }
 
 # ================================================================ Step Functions role
@@ -127,13 +56,43 @@ resource "aws_iam_role" "sfn" {
 }
 
 data "aws_iam_policy_document" "sfn" {
+  # Pipeline steps are Fargate tasks: ecs:runTask.sync. Step Functions tracks each task
+  # through a managed EventBridge rule, which it creates on first use.
   statement {
-    sid     = "RunGlueJobs"
-    actions = ["glue:StartJobRun", "glue:GetJobRun", "glue:GetJobRuns", "glue:BatchStopJobRun"]
+    sid     = "RunJobTasks"
+    actions = ["ecs:RunTask"]
     resources = [
-      aws_glue_job.ingest_raw.arn,
-      aws_glue_job.load_curated.arn,
+      for td in [aws_ecs_task_definition.loader, aws_ecs_task_definition.dbt] :
+      "arn:${local.partition}:ecs:${local.region}:${local.account_id}:task-definition/${td.family}:*"
     ]
+    condition {
+      test     = "ArnEquals"
+      variable = "ecs:cluster"
+      values   = [aws_ecs_cluster.jobs.arn]
+    }
+  }
+
+  statement {
+    sid       = "TrackJobTasks"
+    actions   = ["ecs:StopTask", "ecs:DescribeTasks"]
+    resources = ["arn:${local.partition}:ecs:${local.region}:${local.account_id}:task/${aws_ecs_cluster.jobs.name}/*"]
+  }
+
+  statement {
+    sid       = "PassTaskRoles"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.loader_task.arn, aws_iam_role.dbt_task.arn, aws_iam_role.task_execution.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["ecs-tasks.amazonaws.com"]
+    }
+  }
+
+  statement {
+    sid       = "EcsSyncEventRule"
+    actions   = ["events:PutTargets", "events:PutRule", "events:DescribeRule"]
+    resources = ["arn:${local.partition}:events:${local.region}:${local.account_id}:rule/StepFunctionsGetEventsForECSTaskRule"]
   }
 
   # Smoke-test query at the end of the pipeline. Athena runs it with the caller's credentials.

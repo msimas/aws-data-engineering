@@ -54,3 +54,35 @@ output "lakeformation_catalog_id" {
   description = "Lake Formation / Glue catalog id of this stack's table bucket."
   value       = local.table_catalog_id
 }
+
+output "ecr_repository_url" {
+  description = "ECR repository for the jobs image. Push with: container/build.sh <this> <container_image_tag>."
+  value       = aws_ecr_repository.jobs.repository_url
+}
+
+output "container_image" {
+  description = "Image the task definitions run (must be pushed before the pipeline runs)."
+  value       = local.container_image
+}
+
+output "dbt_artifacts_uri" {
+  description = "Where each dbt run uploads manifest.json, run_results.json and dbt.log."
+  value       = local.dbt_artifacts_uri
+}
+
+output "run_task_commands" {
+  description = "Run one job on Fargate outside the pipeline. Edit the command array to pass other args, e.g. [\"load\",\"--months\",\"2025-02\"] or [\"dbt\",\"build\",\"--select\",\"hourly_demand\"]."
+  value = {
+    for job, cfg in {
+      ingest = { td = aws_ecs_task_definition.loader.arn, cmd = ["ingest"] }
+      load   = { td = aws_ecs_task_definition.loader.arn, cmd = ["load"] }
+      dbt    = { td = aws_ecs_task_definition.dbt.arn, cmd = ["dbt", "build"] }
+    } :
+    job => join(" ", [
+      "aws ecs run-task --region ${local.region} --cluster ${aws_ecs_cluster.jobs.name}",
+      "--task-definition ${cfg.td} --launch-type FARGATE",
+      "--network-configuration 'awsvpcConfiguration={subnets=[${join(",", local.task_subnet_ids)}],securityGroups=[${aws_security_group.tasks.id}],assignPublicIp=${var.task_assign_public_ip ? "ENABLED" : "DISABLED"}}'",
+      "--overrides '${jsonencode({ containerOverrides = [{ name = "app", command = cfg.cmd }] })}'",
+    ])
+  }
+}

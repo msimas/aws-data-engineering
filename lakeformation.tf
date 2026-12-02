@@ -4,11 +4,14 @@
 #   2. make the Terraform caller an LF admin (append-only, so admins added by SMUS are kept)
 #   3. grant this stack's roles explicit access, at catalog, database and table level
 #
-# Table wildcards cover tables created later too (e.g. the ones the Glue job creates).
+# Table wildcards cover tables created later too (e.g. the ones the loader and dbt create).
 
 locals {
   table_catalog_id = "${local.account_id}:${local.s3tables_catalog_name}/${local.table_bucket_name}"
-  lf_databases     = [local.curated_namespace, local.analytics_namespace]
+
+  # Who writes what: the loader task owns curated, dbt owns analytics + marts. Readers see all.
+  dbt_databases = [local.analytics_namespace, local.marts_namespace]
+  lf_databases  = [local.curated_namespace, local.analytics_namespace, local.marts_namespace]
 
   lf_readers = {
     pipeline = aws_iam_role.sfn.arn
@@ -73,7 +76,7 @@ resource "terraform_data" "lf_admin" {
 # Catalog-level DESCRIBE. aws_lakeformation_permissions puts a nested catalog id in the
 # top-level CatalogId, which the API rejects, so the CLI makes this call (it is idempotent).
 resource "terraform_data" "catalog_describe" {
-  for_each = merge(local.lf_readers, { glue_job = aws_iam_role.glue_job.arn })
+  for_each = merge(local.lf_readers, { loader = aws_iam_role.loader_task.arn, dbt = aws_iam_role.dbt_task.arn })
 
   input = {
     region     = local.region
@@ -107,16 +110,14 @@ resource "terraform_data" "catalog_describe" {
   depends_on = [aws_glue_catalog.s3tables]
 }
 
-# Glue job: full control of the namespaces (it creates tables) and their tables.
-resource "aws_lakeformation_permissions" "glue_job_db" {
-  for_each = toset(local.lf_databases)
-
-  principal   = aws_iam_role.glue_job.arn
+# Loader task (ingest/load): full control of curated (it creates yellow_trips).
+resource "aws_lakeformation_permissions" "loader_db" {
+  principal   = aws_iam_role.loader_task.arn
   permissions = ["ALL"]
 
   database {
     catalog_id = local.table_catalog_id
-    name       = each.value
+    name       = aws_s3tables_namespace.curated.namespace
   }
 
   lifecycle {
@@ -125,15 +126,13 @@ resource "aws_lakeformation_permissions" "glue_job_db" {
   depends_on = [terraform_data.catalog_describe]
 }
 
-resource "aws_lakeformation_permissions" "glue_job_tables" {
-  for_each = toset(local.lf_databases)
-
-  principal   = aws_iam_role.glue_job.arn
+resource "aws_lakeformation_permissions" "loader_tables" {
+  principal   = aws_iam_role.loader_task.arn
   permissions = ["ALL"]
 
   table {
     catalog_id    = local.table_catalog_id
-    database_name = each.value
+    database_name = aws_s3tables_namespace.curated.namespace
     wildcard      = true
   }
 
@@ -165,7 +164,7 @@ resource "aws_lakeformation_permissions" "reader_db" {
   lifecycle {
     replace_triggered_by = [aws_glue_catalog.s3tables]
   }
-  depends_on = [terraform_data.catalog_describe]
+  depends_on = [terraform_data.catalog_describe, aws_s3tables_namespace.marts]
 }
 
 resource "aws_lakeformation_permissions" "reader_tables" {
@@ -183,5 +182,72 @@ resource "aws_lakeformation_permissions" "reader_tables" {
   lifecycle {
     replace_triggered_by = [aws_glue_catalog.s3tables]
   }
+  depends_on = [terraform_data.catalog_describe, aws_s3tables_namespace.marts]
+}
+
+# dbt task: reads curated, owns analytics + marts (creates, drops and rewrites their tables).
+resource "aws_lakeformation_permissions" "dbt_source_db" {
+  principal   = aws_iam_role.dbt_task.arn
+  permissions = ["DESCRIBE"]
+
+  database {
+    catalog_id = local.table_catalog_id
+    name       = aws_s3tables_namespace.curated.namespace
+  }
+
+  lifecycle {
+    replace_triggered_by = [aws_glue_catalog.s3tables]
+  }
   depends_on = [terraform_data.catalog_describe]
+}
+
+resource "aws_lakeformation_permissions" "dbt_source_tables" {
+  principal   = aws_iam_role.dbt_task.arn
+  permissions = ["SELECT", "DESCRIBE"]
+
+  table {
+    catalog_id    = local.table_catalog_id
+    database_name = aws_s3tables_namespace.curated.namespace
+    wildcard      = true
+  }
+
+  lifecycle {
+    replace_triggered_by = [aws_glue_catalog.s3tables]
+  }
+  depends_on = [terraform_data.catalog_describe]
+}
+
+resource "aws_lakeformation_permissions" "dbt_owned_db" {
+  for_each = toset(local.dbt_databases)
+
+  principal   = aws_iam_role.dbt_task.arn
+  permissions = ["ALL"]
+
+  database {
+    catalog_id = local.table_catalog_id
+    name       = each.value
+  }
+
+  lifecycle {
+    replace_triggered_by = [aws_glue_catalog.s3tables]
+  }
+  depends_on = [terraform_data.catalog_describe, aws_s3tables_namespace.marts]
+}
+
+resource "aws_lakeformation_permissions" "dbt_owned_tables" {
+  for_each = toset(local.dbt_databases)
+
+  principal   = aws_iam_role.dbt_task.arn
+  permissions = ["ALL"]
+
+  table {
+    catalog_id    = local.table_catalog_id
+    database_name = each.value
+    wildcard      = true
+  }
+
+  lifecycle {
+    replace_triggered_by = [aws_glue_catalog.s3tables]
+  }
+  depends_on = [terraform_data.catalog_describe, aws_s3tables_namespace.marts]
 }

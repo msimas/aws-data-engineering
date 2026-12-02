@@ -1,6 +1,69 @@
-# Step Functions orchestrates the pipeline: ingest -> load -> Athena smoke test.
-# It is preferred over Glue Workflows because it gives native .sync integrations, retries,
-# visual run history and easy fan-out later on.
+# Step Functions orchestrates the pipeline. Every step but the last is a Fargate task from
+# the same image (ecs.tf):
+#   IngestRaw (loader: ingest) -> LoadCurated (loader: load) -> TransformDbt (dbt: dbt build)
+#   -> SmokeTestQuery (Athena)
+# Each task is followed by an explicit exit-code check, so a failed job always fails the run.
+
+locals {
+  task_network_config = {
+    AwsvpcConfiguration = {
+      Subnets        = local.task_network.subnets
+      SecurityGroups = local.task_network.security_groups
+      AssignPublicIp = local.task_network.assign_public_ip ? "ENABLED" : "DISABLED"
+    }
+  }
+
+  # name => task definition, container command, next state
+  pipeline_tasks = {
+    IngestRaw    = { task_definition = aws_ecs_task_definition.loader.arn, command = ["ingest"], next = "LoadCurated" }
+    LoadCurated  = { task_definition = aws_ecs_task_definition.loader.arn, command = ["load"], next = "TransformDbt" }
+    TransformDbt = { task_definition = aws_ecs_task_definition.dbt.arn, command = ["dbt", "build"], next = "SmokeTestQuery" }
+  }
+
+  pipeline_task_states = merge([
+    for name, t in local.pipeline_tasks : {
+      (name) = {
+        Type     = "Task"
+        Resource = "arn:${local.partition}:states:::ecs:runTask.sync"
+        Arguments = {
+          Cluster              = aws_ecs_cluster.jobs.arn
+          TaskDefinition       = t.task_definition
+          LaunchType           = "FARGATE"
+          NetworkConfiguration = local.task_network_config
+          Overrides = {
+            ContainerOverrides = [{ Name = "app", Command = t.command }]
+          }
+        }
+        Retry = [{
+          # capacity / API hiccups only; job failures are caught by the exit-code check
+          ErrorEquals     = ["ECS.AmazonECSException", "ECS.ServerException"]
+          IntervalSeconds = 30
+          MaxAttempts     = 2
+          BackoffRate     = 2
+        }]
+        Output = {
+          taskArn    = "{% $states.result.TaskArn %}"
+          exitCode   = "{% $exists($states.result.Containers[0].ExitCode) ? $states.result.Containers[0].ExitCode : -1 %}"
+          stopReason = "{% $exists($states.result.StoppedReason) ? $states.result.StoppedReason : '' %}"
+        }
+        Next = "${name}Succeeded"
+      }
+      "${name}Succeeded" = {
+        Type = "Choice"
+        Choices = [{
+          Condition = "{% $states.input.exitCode = 0 %}"
+          Next      = t.next
+        }]
+        Default = "${name}Failed"
+      }
+      "${name}Failed" = {
+        Type  = "Fail"
+        Error = "TaskExitedNonZero"
+        Cause = "${name} failed; see CloudWatch Logs ${aws_cloudwatch_log_group.tasks.name} (stream prefix jobs/app)"
+      }
+    }
+  ]...)
+}
 
 resource "aws_cloudwatch_log_group" "sfn" {
   name              = "/aws/vendedlogs/states/${local.name}-pipeline"
@@ -19,34 +82,10 @@ resource "aws_sfn_state_machine" "pipeline" {
   }
 
   definition = jsonencode({
-    Comment       = "NYC taxi lakehouse: raw ingest -> S3 Tables (Iceberg) -> Athena check"
+    Comment       = "NYC taxi lakehouse on Fargate: ingest -> load (Iceberg, S3 Tables) -> dbt -> Athena check"
     QueryLanguage = "JSONata"
     StartAt       = "IngestRaw"
-    States = {
-      IngestRaw = {
-        Type     = "Task"
-        Resource = "arn:${local.partition}:states:::glue:startJobRun.sync"
-        Arguments = {
-          JobName = aws_glue_job.ingest_raw.name
-        }
-        Retry = [{
-          ErrorEquals     = ["Glue.AWSGlueException", "Glue.ConcurrentRunsExceededException"]
-          IntervalSeconds = 30
-          MaxAttempts     = 2
-          BackoffRate     = 2
-        }]
-        Next = "LoadCurated"
-      }
-
-      LoadCurated = {
-        Type     = "Task"
-        Resource = "arn:${local.partition}:states:::glue:startJobRun.sync"
-        Arguments = {
-          JobName = aws_glue_job.load_curated.name
-        }
-        Next = "SmokeTestQuery"
-      }
-
+    States = merge(local.pipeline_task_states, {
       SmokeTestQuery = {
         Type     = "Task"
         Resource = "arn:${local.partition}:states:::athena:startQueryExecution.sync"
@@ -61,7 +100,7 @@ resource "aws_sfn_state_machine" "pipeline" {
         }
         End = true
       }
-    }
+    })
   })
 }
 

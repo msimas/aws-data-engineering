@@ -1,0 +1,10 @@
+# Write integration for Amazon S3 Tables (dbt-athena >= 1.11).
+# catalog_database is the Athena/Glue name of the table bucket: s3tablescatalog/<table-bucket>.
+catalogs:
+  - name: lake
+    active_write_integration: s3_tables
+    write_integrations:
+      - name: s3_tables
+        catalog_type: s3_tables
+        table_format: iceberg
+        catalog_database: "{{ env_var('DBT_TABLE_CATALOG') }}"

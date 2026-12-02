@@ -10,7 +10,7 @@
 
 locals {
   table_catalog_id = local.lake.lakeformation_catalog_id
-  shared_databases = ["curated", "analytics"]
+  shared_databases = ["curated", "analytics", "marts"]
 }
 
 # Grants are attached to catalog objects. When the lakehouse recreates the catalog (e.g. an

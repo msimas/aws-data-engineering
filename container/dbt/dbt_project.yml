@@ -1,0 +1,27 @@
+name: nyctaxi
+version: "1.0.0"
+config-version: 2
+profile: nyctaxi
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+target-path: target
+clean-targets: [target, logs]
+
+models:
+  nyctaxi:
+    # Staging models are inlined as CTEs. Athena cannot create views inside the
+    # federated s3tablescatalog, so everything persisted is an Iceberg table.
+    staging:
+      +materialized: ephemeral
+    # Gold layer. catalogs.yml routes these to the S3 table bucket: no S3 location in the
+    # DDL, drop-and-recreate instead of RENAME, drops go through Glue.
+    analytics:
+      +materialized: table
+      +table_type: iceberg
+      +catalog_name: lake
+    marts:
+      +materialized: table
+      +table_type: iceberg
+      +catalog_name: lake

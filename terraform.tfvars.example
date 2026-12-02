@@ -4,9 +4,15 @@ environment  = "dev"
 
 taxi_months = ["2025-01", "2025-02", "2025-03"]
 
+# Jobs image tag in this stack's ECR repo, pushed by container/build.sh (default: git commit, 12 chars).
+#   container_image_tag = "<git rev-parse --short=12 HEAD>"
+container_image_tag = "CHANGE-ME"
+
 # Set false if S3 Tables <-> Glue integration is already enabled in this account/region
 manage_s3tables_catalog_integration = true
 
-# glue_execution_class         = "FLEX"
+# task_cpu_architecture        = "ARM64"                # Graviton; build with PLATFORM=linux/arm64
+# task_subnet_ids              = ["subnet-..."]         # default: the default VPC's subnets
+# task_assign_public_ip        = false                  # private subnets with a NAT gateway
 # pipeline_schedule_expression = "cron(0 6 5 * ? *)"   # 06:00 UTC on the 5th of each month
 # table_bucket_kms_key_arn     = "arn:aws:kms:us-east-1:123456789012:key/..."

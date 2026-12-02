@@ -1,6 +1,6 @@
 # General-purpose S3 buckets:
 #   raw    - landing zone holding the untouched TLC source files (the replayable "bronze" copy)
-#   assets - Glue scripts, temp dir, Spark UI event logs
+#   assets - dbt run artifacts (manifest, run_results, logs)
 
 locals {
   gp_buckets = {
@@ -85,21 +85,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "assets" {
   bucket = aws_s3_bucket.this["assets"].id
 
   rule {
-    id     = "expire-temp-and-logs"
+    id     = "expire-dbt-run-artifacts"
     status = "Enabled"
     filter {
-      prefix = "tmp/"
-    }
-    expiration {
-      days = 7
-    }
-  }
-
-  rule {
-    id     = "expire-spark-ui-logs"
-    status = "Enabled"
-    filter {
-      prefix = "sparkui/"
+      prefix = "dbt/runs/"
     }
     expiration {
       days = 30
@@ -136,15 +125,4 @@ resource "aws_s3_bucket_policy" "this" {
   policy   = data.aws_iam_policy_document.tls_only[each.key].json
 
   depends_on = [aws_s3_bucket_public_access_block.this]
-}
-
-# ---------------------------------------------------------------- Glue job scripts
-
-resource "aws_s3_object" "glue_scripts" {
-  for_each = fileset("${path.module}/glue/scripts", "*.py")
-
-  bucket      = aws_s3_bucket.this["assets"].id
-  key         = "glue/scripts/${each.value}"
-  source      = "${path.module}/glue/scripts/${each.value}"
-  source_hash = filemd5("${path.module}/glue/scripts/${each.value}")
 }

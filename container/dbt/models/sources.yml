@@ -1,0 +1,12 @@
+version: 2
+
+sources:
+  - name: curated
+    description: Cleaned, typed tables written by the Glue Spark job (load_curated).
+    database: "{{ env_var('DBT_TABLE_CATALOG') }}"
+    schema: curated
+    tables:
+      - name: yellow_trips
+        description: One row per yellow-taxi trip, partitioned by month(pickup_datetime).
+      - name: taxi_zones
+        description: TLC taxi zone lookup (location_id -> borough, zone).

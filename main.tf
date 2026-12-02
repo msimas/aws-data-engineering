@@ -18,8 +18,10 @@ locals {
 
   # Medallion-style layout inside the table bucket.
   #   raw (S3 general purpose, immutable source files) -> curated (cleaned, typed) -> analytics (aggregates)
+  #   curated is written by the loader task; analytics and marts by dbt (ecs.tf, container/).
   curated_namespace   = "curated"
   analytics_namespace = "analytics"
+  marts_namespace     = "marts"
 
   # How every engine addresses the table bucket through the Glue Data Catalog.
   s3tables_catalog_name = "s3tablescatalog"

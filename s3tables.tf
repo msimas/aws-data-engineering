@@ -34,11 +34,17 @@ resource "aws_s3tables_namespace" "analytics" {
   table_bucket_arn = aws_s3tables_table_bucket.lake.arn
 }
 
+# dbt owns every table in here and in analytics (it drops and recreates them on each run).
+resource "aws_s3tables_namespace" "marts" {
+  namespace        = local.marts_namespace
+  table_bucket_arn = aws_s3tables_table_bucket.lake.arn
+}
+
 # Two ways to define tables are shown here:
 #   1. Declarative (below): a small dimension table whose schema Terraform owns.
-#   2. Created by the Glue job: `curated.yellow_trips` and `analytics.daily_trip_summary`.
-#      They need Iceberg partition specs and sort orders, which this resource does not expose
-#      yet, so the Spark job runs CREATE TABLE IF NOT EXISTS for them.
+#   2. Created by the jobs: `curated.yellow_trips` (loader, PyIceberg) and `analytics.*` /
+#      `marts.*` (dbt). They need Iceberg partition specs and sort orders, which this resource
+#      does not expose yet.
 resource "aws_s3tables_table" "taxi_zones" {
   name             = "taxi_zones"
   namespace        = aws_s3tables_namespace.curated.namespace
