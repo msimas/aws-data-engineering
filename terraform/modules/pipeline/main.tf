@@ -1,23 +1,33 @@
 # Step Functions orchestrates the pipeline. Every step but the last is a Fargate task from
-# the same image (ecs.tf):
+# the same image (jobs module):
 #   IngestRaw (loader: ingest) -> LoadCurated (loader: load) -> TransformDbt (dbt: dbt build)
 #   -> SmokeTestQuery (Athena)
 # Each task is followed by an explicit exit-code check, so a failed job always fails the run.
 
+data "aws_caller_identity" "current" {}
+data "aws_partition" "current" {}
+data "aws_region" "current" {}
+
+locals {
+  account_id = data.aws_caller_identity.current.account_id
+  partition  = data.aws_partition.current.partition
+  region     = data.aws_region.current.region
+}
+
 locals {
   task_network_config = {
     AwsvpcConfiguration = {
-      Subnets        = local.task_network.subnets
-      SecurityGroups = local.task_network.security_groups
-      AssignPublicIp = local.task_network.assign_public_ip ? "ENABLED" : "DISABLED"
+      Subnets        = var.jobs.network.subnets
+      SecurityGroups = var.jobs.network.security_groups
+      AssignPublicIp = var.jobs.network.assign_public_ip ? "ENABLED" : "DISABLED"
     }
   }
 
   # name => task definition, container command, next state
   pipeline_tasks = {
-    IngestRaw    = { task_definition = aws_ecs_task_definition.loader.arn, command = ["ingest"], next = "LoadCurated" }
-    LoadCurated  = { task_definition = aws_ecs_task_definition.loader.arn, command = ["load"], next = "TransformDbt" }
-    TransformDbt = { task_definition = aws_ecs_task_definition.dbt.arn, command = ["dbt", "build"], next = "SmokeTestQuery" }
+    IngestRaw    = { task_definition = var.jobs.task_definitions["loader"].arn, command = ["ingest"], next = "LoadCurated" }
+    LoadCurated  = { task_definition = var.jobs.task_definitions["loader"].arn, command = ["load"], next = "TransformDbt" }
+    TransformDbt = { task_definition = var.jobs.task_definitions["dbt"].arn, command = ["dbt", "build"], next = "SmokeTestQuery" }
   }
 
   pipeline_task_states = merge([
@@ -26,12 +36,12 @@ locals {
         Type     = "Task"
         Resource = "arn:${local.partition}:states:::ecs:runTask.sync"
         Arguments = {
-          Cluster              = aws_ecs_cluster.jobs.arn
+          Cluster              = var.jobs.cluster.arn
           TaskDefinition       = t.task_definition
           LaunchType           = "FARGATE"
           NetworkConfiguration = local.task_network_config
           Overrides = {
-            ContainerOverrides = [{ Name = "app", Command = t.command }]
+            ContainerOverrides = [{ Name = var.jobs.container_name, Command = t.command }]
           }
         }
         Retry = [{
@@ -59,19 +69,19 @@ locals {
       "${name}Failed" = {
         Type  = "Fail"
         Error = "TaskExitedNonZero"
-        Cause = "${name} failed; see CloudWatch Logs ${aws_cloudwatch_log_group.tasks.name} (stream prefix jobs/app)"
+        Cause = "${name} failed; see CloudWatch Logs ${var.jobs.log_group_name} (stream prefix jobs/app)"
       }
     }
   ]...)
 }
 
 resource "aws_cloudwatch_log_group" "sfn" {
-  name              = "/aws/vendedlogs/states/${local.name}-pipeline"
+  name              = "/aws/vendedlogs/states/${var.name}-pipeline"
   retention_in_days = 30
 }
 
 resource "aws_sfn_state_machine" "pipeline" {
-  name     = "${local.name}-pipeline"
+  name     = "${var.name}-pipeline"
   role_arn = aws_iam_role.sfn.arn
   type     = "STANDARD"
 
@@ -90,8 +100,8 @@ resource "aws_sfn_state_machine" "pipeline" {
         Type     = "Task"
         Resource = "arn:${local.partition}:states:::athena:startQueryExecution.sync"
         Arguments = {
-          WorkGroup   = aws_athena_workgroup.lakehouse.name
-          QueryString = "SELECT date_format(pickup_datetime, '%Y-%m') AS month, count(*) AS trips FROM \"${local.athena_catalog}\".\"${local.curated_namespace}\".\"yellow_trips\" GROUP BY 1 ORDER BY 1"
+          WorkGroup   = var.athena_workgroup.name
+          QueryString = "SELECT date_format(pickup_datetime, '%Y-%m') AS month, count(*) AS trips FROM ${var.smoke_test_table} GROUP BY 1 ORDER BY 1"
         }
         Output = {
           queryExecutionId = "{% $states.result.QueryExecution.QueryExecutionId %}"
@@ -107,7 +117,7 @@ resource "aws_sfn_state_machine" "pipeline" {
 # ---------------------------------------------------------------- optional schedule
 
 data "aws_iam_policy_document" "scheduler_assume" {
-  count = var.pipeline_schedule_expression == null ? 0 : 1
+  count = var.schedule_expression == null ? 0 : 1
 
   statement {
     actions = ["sts:AssumeRole"]
@@ -124,13 +134,13 @@ data "aws_iam_policy_document" "scheduler_assume" {
 }
 
 resource "aws_iam_role" "scheduler" {
-  count              = var.pipeline_schedule_expression == null ? 0 : 1
-  name               = "${local.name}-scheduler"
+  count              = var.schedule_expression == null ? 0 : 1
+  name               = "${var.name}-scheduler"
   assume_role_policy = data.aws_iam_policy_document.scheduler_assume[0].json
 }
 
 resource "aws_iam_role_policy" "scheduler" {
-  count = var.pipeline_schedule_expression == null ? 0 : 1
+  count = var.schedule_expression == null ? 0 : 1
   name  = "start-pipeline"
   role  = aws_iam_role.scheduler[0].id
   policy = jsonencode({
@@ -144,10 +154,10 @@ resource "aws_iam_role_policy" "scheduler" {
 }
 
 resource "aws_scheduler_schedule" "pipeline" {
-  count = var.pipeline_schedule_expression == null ? 0 : 1
+  count = var.schedule_expression == null ? 0 : 1
 
-  name                         = "${local.name}-pipeline"
-  schedule_expression          = var.pipeline_schedule_expression
+  name                         = "${var.name}-pipeline"
+  schedule_expression          = var.schedule_expression
   schedule_expression_timezone = "UTC"
 
   flexible_time_window {

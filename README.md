@@ -23,25 +23,39 @@ A Terraform sample of a serverless lakehouse built on current AWS products (late
                          (Lake Formation mode; Iceberg REST at https://glue.<region>.amazonaws.com/iceberg)
 ```
 
-## What gets deployed
+## Repository layout
 
-| File | Resources |
+```
+container/                  the jobs image (built separately, see below)
+  Dockerfile  build.sh  pyproject.toml  uv.lock
+  src/lakehouse/            `lakehouse ingest | load | dbt` CLI
+  dbt/                      dbt project (dbt-athena)
+terraform/                  root module: wires the modules together
+  main.tf  variables.tf  outputs.tf  versions.tf  terraform.tfvars.example
+  modules/
+    storage/                raw + assets buckets, S3 table bucket, namespaces, taxi_zones table
+    catalog/                s3tablescatalog (Lake Formation mode), LF registration + admin, every LF grant
+    query/                  Athena workgroup, saved queries (sql/), read-only analyst role
+    jobs/                   ECR repo, ECS cluster, Fargate task definitions + task roles, egress-only SG
+    pipeline/               Step Functions (ingest → load → dbt → Athena check), its role, optional schedule
+  scripts/athena-query.sh   run SQL from the CLI
+  smus/                     optional SageMaker Unified Studio stack (separate state)
+```
+
+| Module | What's in it |
 |---|---|
-| `s3tables.tf` | Table bucket (SSE-S3 or KMS, unreferenced-file cleanup), namespaces `curated`, `analytics` and `marts`, Terraform-managed `taxi_zones` table with compaction and snapshot policies |
-| `glue_catalog.tf` | `s3tablescatalog` federated catalog, which is the S3 Tables ↔ Glue Data Catalog integration, in **Lake Formation mode** |
-| `lakeformation.tf` | S3 Tables registration with Lake Formation, the Terraform caller as LF admin, explicit LF grants for every role (see [Permissions model](#permissions-model)) |
-| `s3.tf` | Raw landing bucket and an assets bucket (dbt run artifacts). Both block public access, enforce TLS only and use bucket-owner ownership |
-| `ecs.tf` | ECR repo, ECS cluster, the `loader` and `dbt` Fargate task definitions (same image, different roles and sizes), task roles and an egress-only security group. **The image is not built here** (see below) |
-| `orchestration.tf` | Step Functions pipeline (ingest → load → dbt → Athena check) and an optional schedule |
-| `athena.tf` | Workgroup (engine v3, managed query results, a per-query scan cap) and 8 saved queries from `sql/` |
-| `iam.tf` | Least-privilege roles for Step Functions and a read-only **analyst** role (the IAM half of the permissions model) |
-| `container/` | The jobs image, built separately: `Dockerfile`, `pyproject.toml` + `uv.lock`, the `lakehouse` CLI (`src/lakehouse/`), the dbt project (`dbt/`) and `build.sh` |
-| `scripts/` | `athena-query.sh` (run SQL from the CLI) and `lf-add-admin.sh` (append an LF admin safely) |
+| `storage` | Table bucket (SSE-S3 or KMS, unreferenced-file cleanup), namespaces `curated`, `analytics` and `marts`, Terraform-managed `taxi_zones` table with compaction and snapshot policies. Raw and assets buckets block public access, enforce TLS only and use bucket-owner ownership. With `force_destroy`, destroy also deletes the job-created tables so their namespaces can go |
+| `catalog` | The S3 Tables ↔ Glue Data Catalog integration in **Lake Formation mode**, the LF registration, the Terraform caller as LF admin, and explicit LF grants for every principal, declared in `terraform/main.tf` (see [Permissions model](#permissions-model)). Also outputs the IAM ARNs and action lists the other modules' roles use |
+| `query` | Athena workgroup (engine v3, managed query results, a per-query scan cap), the 8 saved queries in `sql/`, and the read-only **analyst** role |
+| `jobs` | ECR repo, ECS cluster, the `loader` and `dbt` task definitions (same image, different roles and sizes), task roles and networking. **The image is not built here** |
+| `pipeline` | Step Functions state machine with an exit-code check after every Fargate step, its role, and an optional EventBridge schedule |
 
 ## Deploy
 
 Prerequisites:
-- Terraform ≥ 1.7. `smus/` needs it, and the root stack has been tested with 1.17.
+- Terraform ≥ 1.7. Tested with 1.17. Terraform commands below run from `terraform/`.
+  `terraform/` and `terraform/smus/` are separate roots. To share one provider download between them, set
+  `plugin_cache_dir = "$HOME/.terraform.d/plugin-cache"` in `~/.terraformrc` (and create the directory).
 - The AWS CLI and `python3` on the machine running Terraform. A few Lake Formation calls go through the CLI (see [Terraform workarounds](#terraform-workarounds)).
 - **Docker** (with BuildKit) wherever you build the image: a laptop or CI. Terraform itself doesn't need it.
 - A default VPC, or set `task_subnet_ids` (see [Batch jobs](#batch-jobs-one-image-on-fargate)).
@@ -49,6 +63,7 @@ Prerequisites:
 - A region where S3 Tables, Fargate and Athena are available. The default is `us-east-1`.
 
 ```bash
+cd terraform
 cp terraform.tfvars.example terraform.tfvars   # adjust as needed
 TAG=$(git rev-parse --short=12 HEAD)          # the image tag Terraform will reference
 
@@ -56,7 +71,7 @@ terraform init
 terraform apply -var container_image_tag=$TAG  # creates the ECR repo; tasks reference <repo>:$TAG
 
 # build + push the image (separately from Terraform; see "Build and push the container image" below)
-container/build.sh "$(terraform output -raw ecr_repository_url)" "$TAG"
+../container/build.sh "$(terraform output -raw ecr_repository_url)" "$TAG"
 
 # run the pipeline (~5-10 min for 3 months, ~10M trips)
 $(terraform output -raw run_pipeline_command)
@@ -67,7 +82,7 @@ task starts, so the tag can be pushed after `apply`, but it must exist before th
 
 ### Build and push the container image
 
-The jobs image is built from `container/` and pushed to the ECR repository Terraform creates
+Run these from `terraform/` too. The jobs image is built from `container/` and pushed to the ECR repository Terraform creates
 (`<account>.dkr.ecr.<region>.amazonaws.com/<project>-<env>-jobs`). You need Docker with BuildKit (the
 default since Docker 23), the AWS CLI, and credentials allowed to push to that repository.
 
@@ -76,9 +91,9 @@ default since Docker 23), the AWS CLI, and credentials allowed to push to that r
 ```bash
 REPO=$(terraform output -raw ecr_repository_url)
 
-container/build.sh "$REPO"            # tag = git commit (12 chars), "-dirty" if container/ has uncommitted changes
-container/build.sh "$REPO" v1.2.0     # or an explicit tag
-PLATFORM=linux/arm64 container/build.sh "$REPO"   # Graviton; pair with task_cpu_architecture = "ARM64"
+../container/build.sh "$REPO"            # tag = git commit (12 chars), "-dirty" if container/ has uncommitted changes
+../container/build.sh "$REPO" v1.2.0     # or an explicit tag
+PLATFORM=linux/arm64 ../container/build.sh "$REPO"   # Graviton; pair with task_cpu_architecture = "ARM64"
 ```
 
 **With plain CLI commands.** These are the same steps the script runs:
@@ -93,7 +108,7 @@ aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "${REPO%%/*}"
 
 # 2. build for the platform the tasks run on (linux/amd64 for X86_64, linux/arm64 for ARM64)
-docker build --platform linux/amd64 -t "$REPO:$TAG" container/
+docker build --platform linux/amd64 -t "$REPO:$TAG" ../container
 
 # 3. push, then check that ECR has it
 docker push "$REPO:$TAG"
@@ -110,7 +125,7 @@ terraform apply -var container_image_tag="$TAG"
 Notes:
 - On an x86 machine, building for `linux/arm64` needs QEMU emulation (`docker run --privileged --rm tonistiigi/binfmt --install arm64`)
   or `docker buildx` with an arm64 builder.
-- The repo keeps the 20 most recent images (`aws_ecr_lifecycle_policy.jobs`), and scans each push for vulnerabilities:
+- The repo keeps the 20 most recent images (`module.jobs.aws_ecr_lifecycle_policy.jobs`), and scans each push for vulnerabilities:
   `aws ecr describe-image-scan-findings --repository-name "${REPO#*/}" --image-id imageTag="$TAG"`.
 - To try the image locally before pushing: `docker run --rm "$REPO:$TAG" --help`.
 
@@ -127,8 +142,8 @@ SELECT * FROM "s3tablescatalog/nyctaxi-lake-dev-tables"."curated"."yellow_trips"
 > **The catalog integration already exists.** `s3tablescatalog` is one per account and region, and its
 > access mode (IAM or Lake Formation) applies to **every table bucket in the region**. If you enabled the
 > integration before, set `manage_s3tables_catalog_integration = false`, or adopt it with
-> `terraform import 'aws_glue_catalog.s3tables[0]' s3tablescatalog`. If it was created in IAM mode, it must
-> be recreated to switch: `terraform apply -replace='aws_glue_catalog.s3tables[0]'`.
+> `terraform import 'module.catalog.aws_glue_catalog.s3tables[0]' s3tablescatalog`. If it was created in IAM mode, it must
+> be recreated to switch: `terraform apply -replace='module.catalog.aws_glue_catalog.s3tables[0]'`.
 
 To backfill more months, change `taxi_months` and re-apply (it's passed to the loader as `TAXI_MONTHS`). Each run
 overwrites only the month partitions it loads, so re-runs are idempotent.
@@ -206,7 +221,7 @@ uv sync                                   # creates .venv from uv.lock
 export AWS_REGION=us-east-1 AWS_ACCOUNT_ID=... RAW_BUCKET=... TABLE_BUCKET=nyctaxi-lake-dev-tables TAXI_MONTHS=2025-01
 uv run lakehouse load --months 2025-01
 
-export DBT_TABLE_CATALOG=$(terraform -chdir=.. output -raw athena_catalog) DBT_ATHENA_WORKGROUP=nyctaxi-lake-dev-lakehouse
+export DBT_TABLE_CATALOG=$(terraform -chdir=../terraform output -raw athena_catalog) DBT_ATHENA_WORKGROUP=nyctaxi-lake-dev-lakehouse
 export DBT_PROJECT_DIR=$PWD/dbt DBT_PROFILES_DIR=$PWD/dbt
 uv run lakehouse dbt build --select hourly_demand
 uv add <package>                          # add a dependency (updates pyproject.toml + uv.lock)
@@ -214,7 +229,7 @@ uv add <package>                          # add a dependency (updates pyproject.
 
 **SQL engine: Athena engine v3.**
 - It is serverless and pay per TB scanned, so it is the natural default for ad-hoc SQL on S3 Tables.
-- It supports Iceberg time travel and metadata tables (see `sql/06` and `sql/07`). It can also write to S3 Tables with `CREATE TABLE` and `INSERT`, which is what dbt uses.
+- It supports Iceberg time travel and metadata tables (see `terraform/modules/query/sql/06` and `07`; run any of them with `terraform/scripts/athena-query.sh <file>`). It can also write to S3 Tables with `CREATE TABLE` and `INSERT`, which is what dbt uses.
 - **Managed query results** remove the results bucket entirely.
 - The per-query scan cap (`athena_bytes_scanned_cutoff`) guards against runaway costs.
 - Alternatives that work on the same tables with no data movement:
@@ -229,7 +244,7 @@ uv add <package>                          # add a dependency (updates pyproject.
 - For many DAGs, consider Amazon MWAA (Airflow).
 
 **Next steps for production:**
-- Remote state with an S3 backend and `use_lockfile`. A commented block is in `versions.tf`.
+- Remote state with an S3 backend and `use_lockfile`. A commented block is in `terraform/versions.tf`.
 - `force_destroy = false`, and `prevent_destroy` on the catalog.
 - KMS for the table bucket.
 - CI that builds and pushes the image on changes to `container/`, then applies Terraform with the new `container_image_tag`.
@@ -254,7 +269,7 @@ data and hands short-lived credentials to principals that hold an LF grant.
 
 Lake Formation grants are made at three levels. Catalog ids look like `<account>:s3tablescatalog/<table-bucket>`.
 
-| Principal | IAM (`iam.tf`, `ecs.tf`, AWS-managed for SMUS) | Catalog | Databases (`curated`, `analytics`, `marts` unless noted) | Tables (wildcard, includes future tables) |
+| Principal | IAM (modules `jobs`, `pipeline`, `query`; AWS-managed for SMUS) | Catalog | Databases (`curated`, `analytics`, `marts` unless noted) | Tables (wildcard, includes future tables) |
 |---|---|---|---|---|
 | `…-loader` (Fargate: ingest, load) | Raw bucket + Glue read/create table + `s3tables:*` read/write + `GetDataAccess` | `DESCRIBE` | `curated`: `ALL` (creates tables) | `curated`: `ALL` |
 | `…-dbt` (Fargate: dbt → Athena) | Athena workgroup + Glue read/create/delete table + `s3tables:*` read/write + `GetDataAccess` | `DESCRIBE` | `curated`: `DESCRIBE`; `analytics`, `marts`: `ALL` | `curated`: `SELECT`, `DESCRIBE`; `analytics`, `marts`: `ALL` |
@@ -263,8 +278,8 @@ Lake Formation grants are made at three levels. Catalog ids look like `<account>
 | SMUS project role `datazone_usr_role_<project>_<env>` | AWS-managed, see below | `DESCRIBE` | `DESCRIBE` | `SELECT`, `DESCRIBE` |
 | Terraform caller | admin | LF data lake **administrator** | | |
 
-- **Lakehouse roles** are granted in `lakeformation.tf`.
-- **The project role** is granted in `smus/lakeformation.tf`, which reads the catalog id from the root stack's outputs.
+- **Lakehouse roles** are granted by the `catalog` module, from the `principals` map in `terraform/main.tf`. Adding a principal or namespace there is all it takes.
+- **The project role** is granted in `terraform/smus/lakeformation.tf`, which reads the catalog id from the root stack's outputs.
 - **New table buckets, namespaces or principals get no access by default.** Grant them in Lake Formation, and give the principal IAM permission for `lakeformation:GetDataAccess`.
 
 ### Why it ended up this way
@@ -275,7 +290,7 @@ We got here by trial and error. Each row below is a failure we hit, so it doesn'
 |---|---|---|
 | SMUS project creation failed: `AmazonSageMakerProvisioning… is not authorized to perform: iam:AttachRolePolicy on … datazone_usr_role_…` | The domain module's `user_role_policy_arns` **replaces** the default project policy, and the AWS-managed provisioning role can only attach a fixed list of AWS-managed policies. | Don't pass custom policies to project roles. Grant data access through Lake Formation instead. |
 | IAM policies can't give a SMUS project access to S3 Tables | Project roles carry `SageMakerStudioProjectUserRolePermissionsBoundary`. It allows **no** `s3tables:*` actions, and the managed project policy allows Glue reads only when `glue:LakeFormationPermissions = Enabled`, i.e. on LF-governed resources. | Data must come through Lake Formation. |
-| After registering S3 Tables with LF, Athena failed: `CATALOG_NOT_FOUND: Catalog 's3tablescatalog/…' does not exist`, while the Glue job kept working | Registered locations are read through LF credential vending, which needs `lakeformation:GetDataAccess`. The Glue role had it; the Step Functions and analyst roles didn't. Athena reports this missing permission as "not found". | Every Athena-side role gets `lakeformation:GetDataAccess` (`iam.tf`). |
+| After registering S3 Tables with LF, Athena failed: `CATALOG_NOT_FOUND: Catalog 's3tablescatalog/…' does not exist`, while the Glue job kept working | Registered locations are read through LF credential vending, which needs `lakeformation:GetDataAccess`. The Glue role had it; the Step Functions and analyst roles didn't. Athena reports this missing permission as "not found". | Every Athena-side role gets `lakeformation:GetDataAccess` (each module's role policy). |
 | SMUS showed `s3tablescatalog` but nothing inside it; queries got `CATALOG_NOT_FOUND`. CloudTrail: `glue:GetCatalog … AccessDenied` for the project role | The catalog was in **IAM mode**. On resources that carry `IAM_ALLOWED_PRINCIPALS`, LF ignores explicit grants, and the project role's IAM policy only works on LF-governed catalogs. | — |
 | Hybrid access mode (opt-in) didn't help | Opt-ins work on databases and tables, but `CreateLakeFormationOptIn` on a **catalog** returns `Resource is not supported`. The block was at catalog level. | — |
 | Revoking the catalog's `IAM_ALLOWED_PRINCIPALS` failed: `Cannot parse null string` | That entry isn't a real grant: it has no author or timestamp. LF generates it from the catalog's access mode, which is **fixed when the catalog is created**. | **Recreate `s3tablescatalog` in Lake Formation mode** and grant every principal explicitly. That's the current setup. |
@@ -289,8 +304,8 @@ We got here by trial and error. Each row below is a failure we hit, so it doesn'
 
 | Problem | Workaround |
 |---|---|
-| `aws_lakeformation_permissions` sends a nested catalog id (`<acct>:s3tablescatalog/<bucket>`) as the top-level `CatalogId`, and the API rejects it (`Catalog id must be a valid AWS account id`) | Catalog-level grants are `terraform_data` + `aws lakeformation grant-permissions` with `Resource.Catalog.Id` (`terraform_data.catalog_describe`, `smus/…project_catalog_grant`). Database- and table-level grants use the resource normally. |
-| `aws_lakeformation_data_lake_settings` overwrites the **whole** settings object, so it would drop the LF admins SMUS registers, and reset them on destroy | `scripts/lf-add-admin.sh` reads the settings, appends the caller and writes them back. It never removes an admin. |
+| `aws_lakeformation_permissions` sends a nested catalog id (`<acct>:s3tablescatalog/<bucket>`) as the top-level `CatalogId`, and the API rejects it (`Catalog id must be a valid AWS account id`) | Catalog-level grants are `terraform_data` + `aws lakeformation grant-permissions` with `Resource.Catalog.Id` (`module.catalog.terraform_data.catalog_describe`, `smus/…project_catalog_grant`). Database- and table-level grants use the resource normally. |
+| `aws_lakeformation_data_lake_settings` overwrites the **whole** settings object, so it would drop the LF admins SMUS registers, and reset them on destroy | `modules/catalog/scripts/lf-add-admin.sh` reads the settings, appends the caller and writes them back. It never removes an admin. |
 | In IAM mode, LF folds `IAM_ALLOWED_PRINCIPALS`' `ALL` into per-principal reads, so grants show endless drift | `ignore_changes = [permissions]` on the affected grants. |
 | Grants don't survive a catalog recreate, and Glue kept the catalog's `create_time` across a replace | The root stack outputs `s3tables_catalog_generation`, a fresh id on every catalog replace. `smus/` grants use `replace_triggered_by` on it. |
 | `aws_lakeformation_resource` can't be imported | When moving the registration between stacks, deregister it in one and register it in the other. |
@@ -304,9 +319,9 @@ We got here by trial and error. Each row below is a failure we hit, so it doesn'
 | S3 Tables storage | well under $1/month for ~200 MB |
 | Athena | $5/TB scanned. The sample queries scan MBs, and a dbt build scans a few hundred MB. |
 
-Nothing runs while idle. `terraform destroy` removes everything, including table data, while `force_destroy = true`.
+Nothing runs while idle. `terraform destroy` removes everything, including table data and the tables the jobs created, while `force_destroy = true`.
 
-## Optional: SageMaker Unified Studio (`smus/`)
+## Optional: SageMaker Unified Studio (`terraform/smus/`)
 
 This is a separate stack built on the official [`aws-ia/terraform-aws-sagemaker-unified-studio`](https://github.com/aws-ia/terraform-aws-sagemaker-unified-studio) module (v0.2.1). It needs Terraform ≥ 1.7.
 
@@ -315,12 +330,12 @@ It creates:
 - A "Lakehouse SQL" project profile with a Glue database and Athena connection. On-demand Redshift Serverless can be enabled with `enable_redshift_serverless`.
 - A `nyc-taxi-analytics` project. You, the Terraform caller, are its owner.
 
-The project role reads this stack's tables through **Lake Formation**. `smus/lakeformation.tf` grants it catalog `DESCRIBE`, database `DESCRIBE`, and `SELECT` + `DESCRIBE` on all tables in `curated` and `analytics`. That only works because the root stack runs the catalog in Lake Formation mode. See [Permissions model](#permissions-model) for why.
+The project role reads this stack's tables through **Lake Formation**. `smus/lakeformation.tf` grants it catalog `DESCRIBE`, database `DESCRIBE`, and `SELECT` + `DESCRIBE` on all tables in `curated`, `analytics` and `marts`. That only works because the root stack runs the catalog in Lake Formation mode. See [Permissions model](#permissions-model) for why.
 
 Deploy the **root stack first**: `smus/` reads its outputs (`lakeformation_catalog_id`, `s3tables_catalog_generation`) from `../terraform.tfstate`.
 
 ```bash
-cd smus
+cd terraform/smus
 terraform init && terraform apply     # reads ../terraform.tfstate for the table bucket
 terraform output domain_url           # open while signed in to the console
 ```

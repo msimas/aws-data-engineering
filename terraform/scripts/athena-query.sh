@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # Run SQL against the lakehouse with Athena and print the result as a table.
 #
-#   scripts/athena-query.sh "SELECT * FROM curated.taxi_zones LIMIT 5"
-#   scripts/athena-query.sh sql/02-busiest-pickup-zones.sql
+#   terraform/scripts/athena-query.sh "SELECT * FROM marts.hourly_demand LIMIT 5"
+#   terraform/scripts/athena-query.sh terraform/modules/query/sql/02-busiest-pickup-zones.sql
 #
 # Bare `namespace.table` names resolve against the S3 Tables catalog, so you can skip
 # the "s3tablescatalog/<bucket>" prefix. ${catalog}/${curated}/${analytics} placeholders
 # in the sql/ files are filled in from Terraform outputs.
 set -euo pipefail
 
-cd "$(dirname "$0")/.."
-
 arg="${1:?usage: $0 <sql-string | path/to/file.sql>}"
+# Read a file argument before changing directory, so paths are relative to where you ran this.
 if [[ -f "$arg" ]]; then sql="$(cat "$arg")"; else sql="$arg"; fi
+
+cd "$(dirname "$0")/.." # the root Terraform module, for `terraform output`
 
 REGION="${AWS_REGION:-$(terraform output -raw run_pipeline_command | sed -E 's/.*--region ([^ ]+).*/\1/')}"
 WORKGROUP="$(terraform output -raw athena_workgroup)"

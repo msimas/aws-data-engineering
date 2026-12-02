@@ -1,6 +1,6 @@
 # Lake Formation access to the S3 Tables lakehouse for the SMUS project.
 #
-# The lakehouse stack (../lakeformation.tf, ../glue_catalog.tf) runs the S3 Tables catalog in
+# The lakehouse stack (../modules/catalog) runs the S3 Tables catalog in
 # Lake Formation mode. It owns the LF registration, the LF admin and the grants for its own
 # roles. This stack only grants the project's user role read access.
 #
