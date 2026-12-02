@@ -14,8 +14,9 @@ override.tf.json
 tfplan
 *.tfplan
 
+.terraform.lock.hcl
+
 # Python
 __pycache__/
 *.pyc
 .venv/
-.terraform.lock.hcl
